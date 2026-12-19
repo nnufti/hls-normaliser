@@ -113,6 +113,15 @@ class PassthroughTests(unittest.IsolatedAsyncioTestCase):
                                                             "Referer": "https://origin.example/"})
         self.request = SimpleNamespace(app={"http": object()}, headers={"User-Agent": "player"})
 
+    async def test_upstream_sign_in_page_is_not_a_playlist(self):
+        url = "https://cdn.example/live.m3u8?sig=private"
+        page = "<html>Sign in</html>"
+        with patch.object(server, "fetch_text", AsyncMock(return_value=(url, page, []))):
+            with self.assertRaises(server.web.HTTPBadGateway) as caught:
+                await server.passthrough(self.request, self.ch, url)
+        self.assertNotIn("private", caught.exception.text)
+        self.assertNotIn(page, caught.exception.text)
+
     async def test_nested_variants_and_audio_keep_working_across_cdns(self):
         master = ('#EXTM3U\n#EXT-X-MEDIA:TYPE=AUDIO,URI="https://audio.example/live.m3u8?x=1"\n'
                   '#EXT-X-STREAM-INF:BANDWIDTH=100\n../video/low.m3u8?sig=abc\n')

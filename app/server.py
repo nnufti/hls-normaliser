@@ -61,6 +61,20 @@ def log(*a):
     print(time.strftime("%Y-%m-%d %H:%M:%S"), *a, flush=True)
 
 
+def log_failure(operation, error):
+    # Exception strings and request URLs can contain upstream credentials.
+    status = getattr(error, "status", None)
+    log(f"{operation} failed: {type(error).__name__}"
+        + (f" (HTTP {status})" if isinstance(status, int) else ""))
+
+
+def upstream_error(operation, error):
+    log_failure(operation, error)
+    if isinstance(error, asyncio.TimeoutError):
+        return web.HTTPGatewayTimeout(text=f"Upstream {operation} timed out. Retry shortly.")
+    return web.HTTPBadGateway(text=f"Upstream {operation} unavailable. Retry shortly.")
+
+
 # ---------------------------------------------------------------- playlist
 
 class Channel:
@@ -120,10 +134,17 @@ class Catalog:
         async with self.lock:
             if time.time() - self.fetched < 300 and self.channels:
                 return
-            async with http.get(UPSTREAM_M3U) as r:
-                r.raise_for_status()
-                text = await r.text()
-            self.header, chans = parse_m3u(text)
+            try:
+                async with http.get(UPSTREAM_M3U, timeout=aiohttp.ClientTimeout(total=15)) as r:
+                    r.raise_for_status()
+                    text = await r.text()
+            except Exception as e:
+                raise upstream_error("catalog", e) from None
+            header, chans = parse_m3u(text)
+            if not chans and not text.lstrip("\ufeff \r\n\t").startswith("#EXTM3U"):
+                log("Upstream catalog did not contain an M3U playlist")
+                raise web.HTTPBadGateway(text="Expected an M3U channel list from the upstream server.")
+            self.header = header
             self.channels = {c.id: c for c in chans}
             self.order = [c.id for c in chans]
             self.fetched = time.time()
@@ -193,6 +214,14 @@ async def fetch_text(http, url, headers):
             if len(body) > limit:
                 raise ValueError("playlist exceeds 4 MiB limit")
         return str(r.url), body.decode("utf-8", errors="replace"), chain
+
+
+async def fetch_hls(http, url, headers):
+    final, text, _ = await fetch_text(http, url, headers)
+    text = text.lstrip("\ufeff \r\n\t")
+    if not text.startswith("#EXTM3U"):
+        raise ValueError("Expected an HLS playlist")
+    return final, text
 
 
 async def video_has_audio(http, ch, media):
@@ -272,7 +301,7 @@ class Slates:
             open(path, "wb").write(data)
             return path
         except Exception as e:
-            log(f"[{ch.id}] logo download failed: {e}")
+            log_failure(f"[{ch.id}] logo download", e)
             return path if os.path.exists(path) else None
 
     async def get(self, http, ch, p, duration):
@@ -381,9 +410,11 @@ class Session:
         self.bytes = 0
         self.started = time.time()
         self.sid = f"{ch.id}@{int(self.started)}"
+        self.endlist = False
+        self.error = None
 
     async def open(self):
-        final, text, _ = await fetch_text(self.http, self.ch.url, self.headers)
+        final, text = await fetch_hls(self.http, self.ch.url, self.headers)
         if "#EXT-X-STREAM-INF" in text:
             master = parse_master(text, final)
             v = max(master.variants, key=lambda x: x.bandwidth)
@@ -391,6 +422,7 @@ class Session:
             self.params.update({k: val for k, val in variant_params(v).items() if k not in ("sr", "ch")})
         else:
             self.media_url = final
+            return text
 
     async def get_bytes(self, url):
         for attempt in range(3):
@@ -454,7 +486,7 @@ class Session:
                     f"{new.get('prof', '?')} {new.get('level', '?')}")
             self.params.update(new)
         except Exception as e:
-            log(f"[{self.ch.id}] format probe failed, using playlist values: {e}")
+            log_failure(f"[{self.ch.id}] format probe (using playlist values)", e)
 
     async def emit(self, seg, disc):
         isad = self.ads.is_ad(seg)
@@ -472,7 +504,7 @@ class Session:
                 self.pending_disc = True
                 return
             except Exception as e:
-                log(f"[{self.ch.id}] slate failed, passing ad through: {e}")
+                log_failure(f"[{self.ch.id}] slate (passing ad through)", e)
         if seg.map:
             log(f"[{self.ch.id}] fmp4 segment skipped")
             self.pending_disc = True
@@ -482,7 +514,7 @@ class Session:
             if seg.key:
                 data = decrypt(data, await self.key(seg.key[1]), seg.key[2], seg.seq)
         except Exception as e:
-            log(f"[{self.ch.id}] segment {seg.seq} failed: {e}")
+            self.error = upstream_error(f"segment {seg.seq}", e)
             self.pending_disc = True
             return
         pes = self.demux.feed(data)
@@ -504,31 +536,47 @@ class Session:
         Session.active[self.sid] = self
         log(f"[{self.ch.id}] stream start ({self.ch.name})")
         try:
-            await self.open()
+            initial = await self.open()
             next_seq, force_disc, fails = None, False, 0
+            missing_from = None
             behind_since = None
             while True:
                 try:
-                    murl, text, _ = await fetch_text(self.http, self.media_url, self.headers)
+                    if initial is not None:
+                        murl, text, initial = self.media_url, initial, None
+                    else:
+                        murl, text = await fetch_hls(self.http, self.media_url, self.headers)
                     m = parse_media(text, murl)  # a malformed playlist counts as a failed fetch
+                    self.endlist = m.endlist
+                    self.error = None
                     fails = 0
                 except Exception as e:
                     fails += 1
-                    log(f"[{self.ch.id}] playlist fetch failed ({fails}): {e}")
+                    self.error = upstream_error(f"media playlist (attempt {fails})", e)
                     if fails >= 3:
                         await asyncio.sleep(1)
-                        await self.open()
-                        next_seq, force_disc, fails = None, True, 0
+                        initial = await self.open()
+                        next_seq, missing_from, force_disc, fails = None, None, True, 0
                     else:
                         await asyncio.sleep(1)
                     continue
                 if not m.segments:
+                    if m.endlist:
+                        return
                     await asyncio.sleep(1)
                     continue
                 first, last = m.segments[0].seq, m.segments[-1].seq
-                live_edge = m.segments[max(0, len(m.segments) - 3)].seq
+                live_edge = max(first, last - 2)
+                # ENDLIST may arrive one reload after a failed live segment. Retry only
+                # the missing tail, never a gap followed by already published media.
+                if m.endlist and missing_from is not None:
+                    next_seq = missing_from
+                if m.endlist and next_seq is not None and next_seq > last:
+                    return
                 if next_seq is None:
-                    next_seq, behind_since = live_edge, None
+                    # Only the last window of a finite source can be served.
+                    next_seq = max(first, last - HlsChannel.WINDOW + 1) if m.endlist else live_edge
+                    behind_since = None
                 elif next_seq < first:  # we fell behind the window: skip ahead
                     log(f"[{self.ch.id}] fell behind, skipping {next_seq} -> {first}")
                     next_seq, force_disc = first, True
@@ -545,18 +593,25 @@ class Session:
                 behind_since = None
                 new = [s for s in m.segments if s.seq >= next_seq]
                 for s in new:
+                    before = self.bytes
                     await self.emit(s, s.disc or force_disc)
+                    if self.bytes != before:
+                        missing_from = None
+                    elif m.endlist:
+                        if self.error is None:
+                            self.error = upstream_error(f"segment {s.seq}", ValueError("no playable media"))
+                        return  # Don't restart or mark a truncated clip as complete.
+                    elif missing_from is None:
+                        missing_from = s.seq
                     force_disc = False
                     next_seq = s.seq + 1
                 if m.endlist:
-                    break
+                    return
                 await asyncio.sleep(max(1.0, m.target / 2))
-        except (ConnectionResetError, aiohttp.ClientConnectionResetError):
-            pass
         except asyncio.CancelledError:
             raise  # idle shutdown: must reach HlsChannel so it doesn't restart the session
         except Exception as e:
-            log(f"[{self.ch.id}] stream error: {type(e).__name__}: {e}")
+            self.error = upstream_error("channel", e)
         finally:
             self.track_ad(False, 0)
             Session.active.pop(self.sid, None)
@@ -595,6 +650,8 @@ class HlsChannel:
     live = {}
     WINDOW = 10
     IDLE = 45
+    # Two 15s playlist reads, three 20s segment attempts, the 20s probe and backoff.
+    STARTUP = 120
 
     def __init__(self, app, ch):
         self.ch = ch
@@ -602,24 +659,27 @@ class HlsChannel:
         self.seq = 0
         self.target = 1
         self.last_access = time.time()
-        self.cond = asyncio.Condition()
+        self.ready = asyncio.Event()
+        self.finished = False
+        self.waiters = 0
+        self.session = None
         self.task = asyncio.create_task(self._run(app))
         self.watch = asyncio.create_task(self._watch())
 
     @classmethod
     def get(cls, app, ch):
         hc = cls.live.get(ch.id)
-        if hc is None or hc.task.done():
+        if hc is None or (hc.task.done() and not hc.finished):
             hc = cls.live[ch.id] = cls(app, ch)
         hc.last_access = time.time()
         return hc
 
     async def _add(self, data, duration):
-        async with self.cond:
-            self.segs.append((self.seq, duration, data))
-            self.seq += 1
-            self.target = max(self.target, math.ceil(duration))
-            self.cond.notify_all()
+        self.segs.append((self.seq, duration, data))
+        self.seq += 1
+        self.target = max(self.target, math.ceil(duration))
+        if not self.session.endlist:
+            self.ready.set()  # A source that started with ENDLIST publishes its window together.
 
     async def _run(self, app):
         # Restart the upstream session if it ends while viewers remain, keeping segment
@@ -628,37 +688,63 @@ class HlsChannel:
         try:
             while True:
                 session = Session(app, self.ch, self._add, mux)
+                self.session = session
                 await session.run()
-                if time.time() - self.last_access > self.IDLE:
+                if session.endlist:
+                    self.finished = session.error is None
+                    break
+                if session.error is not None and not self.segs:
+                    break
+                if not self.waiters and time.time() - self.last_access > self.IDLE:
                     break  # nobody is watching: don't restart
                 mux = session.mux
                 await asyncio.sleep(2)
         finally:
-            if HlsChannel.live.get(self.ch.id) is self:
-                del HlsChannel.live[self.ch.id]
-            self.watch.cancel()
-            async with self.cond:
-                self.cond.notify_all()
+            if not self.finished:
+                if HlsChannel.live.get(self.ch.id) is self:
+                    del HlsChannel.live[self.ch.id]
+                self.watch.cancel()
+            self.ready.set()
 
     async def _watch(self):
         while True:
             await asyncio.sleep(5)
-            if time.time() - self.last_access > self.IDLE:
+            if not self.waiters and time.time() - self.last_access > self.IDLE:
+                if HlsChannel.live.get(self.ch.id) is self:
+                    del HlsChannel.live[self.ch.id]
                 self.task.cancel()
                 return
 
     async def playlist(self):
-        async with self.cond:
-            await asyncio.wait_for(self.cond.wait_for(lambda: len(self.segs) >= 3 or self.task.done()), 30)
+        self.waiters += 1
+        try:
+            await asyncio.wait_for(self.ready.wait(), self.STARTUP)
+        except asyncio.TimeoutError:
+            if not self.segs:
+                raise self.startup_error() from None
+            self.ready.set()  # A slow finite source can now be followed like a live stream.
+        finally:
+            self.waiters -= 1
+            self.last_access = time.time()
         segs = list(self.segs)
-        if not segs:
-            raise web.HTTPServiceUnavailable(text="upstream not available")
+        if self.task.done() and not self.finished:
+            raise self.startup_error()
         cid = quote(self.ch.id, safe="")
         out = ["#EXTM3U", "#EXT-X-VERSION:3", f"#EXT-X-TARGETDURATION:{self.target}",
-               f"#EXT-X-MEDIA-SEQUENCE:{segs[0][0]}"]
+               f"#EXT-X-MEDIA-SEQUENCE:{segs[0][0] if segs else self.seq}"]
         for seq, dur, _ in segs:
             out += [f"#EXTINF:{dur:.3f},", f"/seg/{cid}/{seq}.ts"]
+        if self.finished:
+            out.append("#EXT-X-ENDLIST")
         return "\n".join(out) + "\n"
+
+    def startup_error(self):
+        headers = {"Retry-After": "2"}
+        if self.session and self.session.error is not None:
+            error = self.session.error
+            return type(error)(text=error.text, headers=headers)
+        return web.HTTPServiceUnavailable(text="Waiting for the first playable segment. Retry shortly.",
+                                          headers=headers)
 
     def segment(self, seq):
         self.last_access = time.time()
@@ -728,9 +814,9 @@ async def passthrough(request, ch, url):
     if "Referer" in ch.headers:
         headers["Referer"] = ch.headers["Referer"]
     try:
-        final, text, _ = await fetch_text(request.app["http"], url, headers)
+        final, text = await fetch_hls(request.app["http"], url, headers)
     except Exception as e:
-        raise web.HTTPBadGateway(text=f"upstream: {e}")
+        raise upstream_error("pass-through playlist", e) from None
     master = "#EXT-X-STREAM-INF" in text
     cid = quote(ch.id, safe="")
     nested = lambda u: f"/pt/{cid}/{playlist_token(ch.id, urljoin(final, u))}.m3u8"
@@ -956,7 +1042,7 @@ async def on_start(app):
         await app["catalog"].refresh(app["http"])
         app["catalog"].ensure_classified(app["http"])
     except Exception as e:
-        log(f"startup playlist fetch failed: {e}")
+        log_failure("startup catalog", e)
     if Orphans.enabled():
         app["orphans"] = asyncio.create_task(Orphans.run(app))
     else:
@@ -977,7 +1063,7 @@ def main():
     app.router.add_get("/status", status)
     app.on_startup.append(on_start)
     app.on_cleanup.append(on_stop)
-    log(f"hls-normaliser on :{PORT}, upstream {UPSTREAM_M3U}, slate={'on' if SLATE else 'off'}")
+    log(f"hls-normaliser on :{PORT}, slate={'on' if SLATE else 'off'}")
     web.run_app(app, port=PORT, access_log=None, print=None)
 
 

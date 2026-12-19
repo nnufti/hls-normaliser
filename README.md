@@ -36,9 +36,11 @@ never changes.
 3. **Replaces the ads.** Ad segments are swapped for a placeholder of the same length: the
    channel logo and "Ad break in progress", over silence. The programme comes back at the right
    moment.
-4. **Serves it back as a normal live HLS playlist.** Jellyfin handles it like any other channel.
-   Several viewers on one channel share a single upstream stream. If the upstream source glitches,
-   the proxy reconnects without the TV noticing.
+4. **Serves it back as a normal live HLS playlist.** Several viewers on one channel share a
+   single upstream stream. The proxy publishes the first playable live segment as soon as it's
+   ready. It reconnects after an interruption, but stops when the broadcaster sends
+   `#EXT-X-ENDLIST`. Players can still fetch the final segments until the channel has been idle
+   for 45 seconds.
 
 Resources: about 30 MB of memory when idle. It only does real work while someone is watching a
 proxied channel.
@@ -49,6 +51,8 @@ proxied channel.
   10's broadcast ads when Google has no ad to insert, are part of the programme and look identical
   to it, so you'll still see those. They play smoothly because they cause no jump.
 - **Recordings** of proxied channels get the placeholder in place of ads. It doesn't cut them out.
+- **Already finished streams** are limited to the last 10 segments on repaired channels. Use
+  `FORCE_DIRECT` for an on-demand video if you need the whole programme.
 - **It doesn't make streams more live.** Delay is the same as before (it starts 3 segments behind
   live, as Jellyfin does). Channels often open faster than before, about 2–3 s instead of 5–7 s.
 
@@ -218,6 +222,11 @@ favourites need re-adding again.
 
 ## Troubleshooting
 
+- **A channel is slow to start.** The proxy allows up to two minutes for the first live segment,
+  including retries. Your player may give up sooner. Reopen the channel to try again.
+- **A playlist request fails.** HTTP 502 means the source failed or returned an invalid playlist.
+  HTTP 504 means an upstream request timed out. HTTP 503 during startup means there's no playable
+  segment yet. Check the container log for the operation and any HTTP status from the source.
 - **No channels show as proxy:** the source may not use server-side ads, or uses an ad system the
   proxy doesn't recognise. Check `/status` for the reasons, and try `FORCE_PROXY` for one channel.
 - **A channel won't play through the proxy:** add its tvg-id to `FORCE_DIRECT`. It then plays
