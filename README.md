@@ -116,10 +116,12 @@ channel "new". Note your favourite channels and any series recordings before swi
 
 ### Optional Windows tuner script
 
-Run this from the repo folder in PowerShell to preview the change. No files change by default.
+This needs a copy of the repo (Code → Download ZIP on GitHub, or `git clone`). Run this from
+the repo folder in PowerShell to preview the change. No files change by default.
+`-ExecutionPolicy Bypass` is needed because Windows blocks downloaded scripts by default.
 
 ```powershell
-.\scripts\switch-tuner.ps1 -Url http://localhost:8555/playlist.m3u
+powershell -ExecutionPolicy Bypass -File .\scripts\switch-tuner.ps1 -Url http://localhost:8555/playlist.m3u
 ```
 
 If you have more than one M3U tuner, add `-CurrentUrl '<existing playlist URL>'` to select
@@ -131,8 +133,8 @@ command with `-Apply`. The script refuses to save while Jellyfin is running. It 
 URL, and turns stream sharing off. Other tuners, "Ignore DTS", and scheduled tasks stay as they are.
 
 Start Jellyfin yourself, check "Ignore DTS" and "Allow stream sharing" are both off, then run
-**Refresh Guide** in the dashboard. For rollback, `-AllowStreamSharing` turns sharing back on
-if you had it on before.
+**Refresh Guide** in the dashboard. To roll back, do the same with your original playlist as
+`-Url`, adding `-AllowStreamSharing` if you had sharing on before.
 
 ## Getting updates
 
@@ -146,8 +148,8 @@ docker compose up -d hls-normaliser
 
 If you run Diun or Watchtower, they treat it like any other image, so you get a notification
 (or an automatic update) when a fix lands. Updating restarts the proxy, so anyone watching a
-live channel at that moment has to reopen it. Recordings in progress are interrupted too.
-Nested pass-through playlist links expire when the proxy restarts. Reopen the channel to load fresh links.
+live channel at that moment has to reopen it. That includes pass-through channels like ABC.
+Recordings in progress are interrupted too.
 
 To go back to an earlier build, every build is also tagged `sha-<commit>` (listed under
 Packages on the repo page). Put that tag in place of `latest`.
@@ -186,7 +188,7 @@ python -m unittest discover -s tests
 On Windows, run the tuner script's fixture tests in PowerShell.
 
 ```powershell
-powershell -NoProfile -File .\tests\test_switch_tuner.ps1
+powershell -NoProfile -ExecutionPolicy Bypass -File .\tests\test_switch_tuner.ps1
 ```
 
 The fixture tests use temporary files and mock Jellyfin's service and process checks. They
