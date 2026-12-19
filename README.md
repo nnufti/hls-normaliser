@@ -38,9 +38,9 @@ never changes.
    moment.
 4. **Serves it back as a normal live HLS playlist.** Several viewers on one channel share a
    single upstream stream. The proxy publishes the first playable live segment as soon as it's
-   ready. It reconnects after an interruption, but stops when the broadcaster sends
-   `#EXT-X-ENDLIST`. Players can still fetch the final segments until the channel has been idle
-   for 45 seconds.
+   ready. If a live channel sends `#EXT-X-ENDLIST`, the proxy checks the playlist once more
+   before it tells players the stream has ended. Players can still fetch the final segments
+   until the channel has been idle for 45 seconds.
 
 Resources: about 30 MB of memory when idle. It only does real work while someone is watching a
 proxied channel.
@@ -222,8 +222,12 @@ favourites need re-adding again.
 
 ## Troubleshooting
 
-- **A channel is slow to start.** The proxy allows up to two minutes for the first live segment,
-  including retries. Your player may give up sooner. Reopen the channel to try again.
+- **A channel is slow to start.** If the first playlist request times out or the source returns
+  a temporary error, the proxy tries up to twice more. The player can give up before the proxy's
+  two-minute startup limit.
+- **A channel has finished.** Reopen the channel when the broadcast resumes. The proxy
+  checks the source on request every 10 seconds. Repeated opens don't delay the next check.
+  If segment numbers start over, the proxy may need a second check to confirm the restart.
 - **A playlist request fails.** HTTP 502 means the source failed or returned an invalid playlist.
   HTTP 504 means an upstream request timed out. HTTP 503 during startup means there's no playable
   segment yet. Check the container log for the operation and any HTTP status from the source.
