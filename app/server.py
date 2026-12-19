@@ -21,6 +21,7 @@ from collections import deque
 import re
 import time
 import hashlib
+import hmac
 import uuid
 from urllib.parse import quote, unquote, urljoin
 
@@ -179,7 +180,18 @@ async def fetch_text(http, url, headers):
     async with http.get(url, headers=headers, timeout=aiohttp.ClientTimeout(total=15)) as r:
         r.raise_for_status()
         chain = [str(h.url) for h in r.history] + [str(r.url)]
-        body = await r.content.read(4 * 1024 * 1024)
+        limit = 4 * 1024 * 1024
+        body = bytearray()
+        while True:
+            chunk = await r.content.read(min(64 * 1024, limit + 1 - len(body)))
+            if not chunk:
+                break
+            body.extend(chunk)
+            # HLS starts with #EXTM3U. A continuous TV stream may never reach EOF.
+            if len(body) >= 512 and b"#EXTM3U" not in body[:512]:
+                return str(r.url), "", chain
+            if len(body) > limit:
+                raise ValueError("playlist exceeds 4 MiB limit")
         return str(r.url), body.decode("utf-8", errors="replace"), chain
 
 
@@ -473,10 +485,10 @@ class Session:
             log(f"[{self.ch.id}] segment {seg.seq} failed: {e}")
             self.pending_disc = True
             return
-        if not isad and not self.probed:
+        pes = self.demux.feed(data)
+        if not isad and not self.probed and any(p.kind == "v" for p in pes):
             self.probed = True
             await self.probe(data)
-        pes = self.demux.feed(data)
         if not isad and "a" in self.demux.types():
             for p in pes:
                 if p.kind == "a":
@@ -484,8 +496,9 @@ class Session:
                     if info:
                         self.params["sr"], self.params["ch"] = info[0], info[1]
                     break
-        await self.write(self.mux.segment(pes, self.demux.types(), disc or self.pending_disc), seg.duration)
-        self.pending_disc = False
+        output = self.mux.segment(pes, self.demux.types(), disc or self.pending_disc)
+        await self.write(output, seg.duration)
+        self.pending_disc = not output
 
     async def run(self):
         Session.active[self.sid] = self
@@ -679,6 +692,8 @@ async def channel_hls(request):
 
 
 URI_ATTR_RE = re.compile(r'URI="([^"]+)"')
+# Process-local key: nested links survive reloads, but restart requires refetching /ch/.
+_PLAYLIST_TOKEN_KEY = os.urandom(32)
 
 
 def b64(url):
@@ -687,6 +702,22 @@ def b64(url):
 
 def unb64(token):
     return base64.urlsafe_b64decode(token + "=" * (-len(token) % 4)).decode()
+
+
+def playlist_signature(cid, payload):
+    return hmac.digest(_PLAYLIST_TOKEN_KEY, (cid + "\0" + payload).encode(), "sha256").hex()
+
+
+def playlist_token(cid, url):
+    payload = b64(url)
+    return payload + "." + playlist_signature(cid, payload)
+
+
+def playlist_url(cid, token):
+    payload, signature = token.rsplit(".", 1)
+    if not signature.isascii() or not hmac.compare_digest(signature, playlist_signature(cid, payload)):
+        raise ValueError("invalid playlist signature")
+    return unb64(payload)
 
 
 async def passthrough(request, ch, url):
@@ -702,7 +733,7 @@ async def passthrough(request, ch, url):
         raise web.HTTPBadGateway(text=f"upstream: {e}")
     master = "#EXT-X-STREAM-INF" in text
     cid = quote(ch.id, safe="")
-    nested = lambda u: f"/pt/{cid}/{b64(urljoin(final, u))}.m3u8"
+    nested = lambda u: f"/pt/{cid}/{playlist_token(ch.id, urljoin(final, u))}.m3u8"
     out = []
     for line in text.splitlines():
         l = line.strip()
@@ -721,12 +752,12 @@ async def passthrough(request, ch, url):
 
 
 async def nested_playlist(request):
+    try:
+        url = playlist_url(unquote(request.match_info["cid"]), request.match_info["token"])
+    except ValueError:
+        raise web.HTTPNotFound(text="bad playlist token")
     ch = await lookup(request)
     await Orphans.admit(request.app, ch)
-    try:
-        url = unb64(request.match_info["token"])
-    except Exception:
-        raise web.HTTPNotFound(text="bad playlist token")
     return await passthrough(request, ch, url)
 
 

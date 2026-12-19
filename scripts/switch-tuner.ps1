@@ -1,56 +1,81 @@
-# Points Jellyfin's M3U Live TV tuner at a new URL and restarts Jellyfin so it takes effect.
-#   Switch to proxy : powershell -ExecutionPolicy Bypass -File switch-tuner.ps1 -Url http://localhost:8555/playlist.m3u
-#   Roll back       : powershell -ExecutionPolicy Bypass -File switch-tuner.ps1 -Url https://i.mjh.nz/au/Sydney/raw-tv.m3u8
-# Jellyfin only reads livetv.xml at startup, so this stops the tray app + server, edits the file,
-# makes sure "Refresh Guide" also runs at startup (channel IDs change with the URL, so the guide
-# must be rebuilt straight away), then starts the tray app again (which starts the server).
-# -AllowStreamSharing (switch, default off): leave it off with the proxy. With sharing on, Jellyfin copies a .ts URL into a
-# growing file that clients direct-play, which Wholphin/ExoPlayer handles badly (buffering, jumps).
-# With it off, Jellyfin's ffmpeg remuxes the stream to HLS as it always did for .m3u8 URLs.
-# Changing this does not change channel IDs (only the URL does).
-param([Parameter(Mandatory)][string]$Url, [switch]$AllowStreamSharing)
+# Preview first, stop Jellyfin yourself, then repeat with -Apply.
+# Multiple tuners require -CurrentUrl matching exactly one existing source URL.
+# Example: .\switch-tuner.ps1 -CurrentUrl <existing-url> -Url http://localhost:8555/playlist.m3u
+# Restart Jellyfin yourself after applying, then run Refresh Guide in the dashboard.
+# Stream sharing defaults off for the proxy. Use -AllowStreamSharing for rollback.
+# IgnoreDts and scheduled tasks are preserved.
+[CmdletBinding()]
+param(
+    [Parameter(Mandatory)][string]$Url,
+    [string]$CurrentUrl,
+    [switch]$AllowStreamSharing,
+    [switch]$Apply,
+    [string]$ConfigPath = 'C:\ProgramData\Jellyfin\Server\config\livetv.xml'
+)
 $ErrorActionPreference = 'Stop'
-$cfgDir = 'C:\ProgramData\Jellyfin\Server\config'
-$xmlPath = Join-Path $cfgDir 'livetv.xml'
-$tray = 'C:\Program Files\Jellyfin\Server\jellyfin-windows-tray\Jellyfin.Windows.Tray.exe'
-$refreshGuideTriggers = Join-Path $cfgDir 'ScheduledTasks\bea9b218-c97b-bf98-c5dc-1303bdb9a0ca.js'
-
-Copy-Item $xmlPath "$xmlPath.bak-$(Get-Date -Format yyyyMMdd-HHmmss)"
-
-Write-Host 'Stopping Jellyfin...'
-Get-Process Jellyfin.Windows.Tray -ErrorAction SilentlyContinue | Stop-Process -Force
-$srv = Get-Process jellyfin -ErrorAction SilentlyContinue
-if ($srv) { $srv | Stop-Process -Force; $srv | Wait-Process -Timeout 60 }
-# A force-stopped Jellyfin leaves its ffmpeg children running on their own, downloading streams
-# nobody watches, forever. With Jellyfin down, every ffmpeg from its install folder is one of those.
-Get-CimInstance Win32_Process -Filter "Name='ffmpeg.exe'" |
-    Where-Object { $_.ExecutablePath -like 'C:\Program Files\Jellyfin\Server\*' } |
-    ForEach-Object { Write-Host "Stopping leftover Jellyfin ffmpeg (PID $($_.ProcessId))"; Stop-Process -Id $_.ProcessId -Force }
-
-$xml = [xml](Get-Content $xmlPath -Raw)
-$tuners = @($xml.LiveTvOptions.TunerHosts.TunerHostInfo | Where-Object { $_.Type -eq 'm3u' })
-if ($tuners.Count -ne 1) { throw "Expected exactly one m3u tuner, found $($tuners.Count)" }
-Write-Host "Tuner URL: $($tuners[0].Url) -> $Url"
-$tuners[0].Url = $Url
-Write-Host "AllowStreamSharing: $($tuners[0].AllowStreamSharing) -> $(([bool]$AllowStreamSharing).ToString().ToLower())"
-$tuners[0].AllowStreamSharing = ([bool]$AllowStreamSharing).ToString().ToLower()
-$xml.Save($xmlPath)
-
-# Refresh Guide: keep the default 24h interval, add a startup trigger
-'[{"Type":"StartupTrigger"},{"Type":"IntervalTrigger","IntervalTicks":864000000000}]' |
-    Set-Content -Path $refreshGuideTriggers -Encoding ascii -NoNewline
-
-Write-Host 'Starting Jellyfin...'
-Start-Process $tray
-Start-Sleep 20
-if (-not (Get-Process jellyfin -ErrorAction SilentlyContinue)) {
-    Write-Host 'Tray app did not start the server; starting it directly.'
-    Start-Process 'C:\Program Files\Jellyfin\Server\jellyfin.exe' -ArgumentList '--datadir "C:\ProgramData\Jellyfin\Server"' -WindowStyle Hidden
+$destination = $null
+if (-not [Uri]::TryCreate($Url, [UriKind]::Absolute, [ref]$destination) -or
+    $destination.Scheme -notin @('http', 'https') -or -not $destination.Host) {
+    throw 'Destination must be an absolute HTTP or HTTPS URL.'
 }
-$deadline = (Get-Date).AddMinutes(3)
-do {
-    Start-Sleep 3
-    try { $ok = (Invoke-WebRequest http://localhost:8096/System/Info/Public -UseBasicParsing -TimeoutSec 5).StatusCode -eq 200 } catch { $ok = $false }
-} until ($ok -or (Get-Date) -gt $deadline)
-if (-not $ok) { throw 'Jellyfin did not come back within 3 minutes - check the tray app' }
-Write-Host 'Jellyfin is up; Refresh Guide runs at startup (takes a minute or two).'
+# Parser exceptions can contain credentials from the configuration.
+try {
+    $ConfigPath = (Get-Item -LiteralPath $ConfigPath).FullName
+    $original = [IO.File]::ReadAllBytes($ConfigPath)
+    $xml = New-Object System.Xml.XmlDocument
+    $xml.PreserveWhitespace = $true
+    $xml.XmlResolver = $null
+    $settings = New-Object System.Xml.XmlReaderSettings
+    $settings.DtdProcessing = [System.Xml.DtdProcessing]::Prohibit
+    $stream = New-Object IO.MemoryStream(,$original)
+    $reader = [System.Xml.XmlReader]::Create($stream, $settings)
+    try { $xml.Load($reader) } finally { $reader.Dispose(); $stream.Dispose() }
+} catch { throw 'Unable to read a valid Live TV XML configuration. No changes made.' }
+$tuners = @($xml.SelectNodes('/LiveTvOptions/TunerHosts/TunerHostInfo') |
+    Where-Object { $_.Type -eq 'm3u' })
+if ($PSBoundParameters.ContainsKey('CurrentUrl')) {
+    if ([string]::IsNullOrWhiteSpace($CurrentUrl)) { throw 'CurrentUrl cannot be empty.' }
+    $tuners = @($tuners | Where-Object { [string]::Equals($_.Url, $CurrentUrl, [StringComparison]::Ordinal) })
+}
+if ($tuners.Count -ne 1) {
+    throw "Selection matched $($tuners.Count) M3U tuners. Supply -CurrentUrl matching exactly one existing tuner. No changes made."
+}
+$tuner = $tuners[0]
+if (-not $tuner.SelectSingleNode('Url')) { throw 'Selected tuner has no URL element.' }
+$tuner.Url = $Url
+$sharing = $tuner.SelectSingleNode('AllowStreamSharing')
+if (-not $sharing) {
+    $sharing = $xml.CreateElement('AllowStreamSharing')
+    [void]$tuner.AppendChild($sharing)
+}
+$sharing.InnerText = ([bool]$AllowStreamSharing).ToString().ToLowerInvariant()
+Write-Host "Selected one M3U tuner. AllowStreamSharing will be $($sharing.InnerText)."
+if ($tuner.IgnoreDts -eq 'true') {
+    Write-Warning 'Ignore DTS is enabled. Turn it off in the dashboard when using the proxy.'
+}
+Write-Host 'Changing the URL changes channel IDs. You may need to re-add favourites and recordings.'
+if (-not $Apply) {
+    Write-Host 'No files changed. Stop Jellyfin, then repeat with -Apply to save.'
+    return
+}
+# Never stop anything: refuse writes while a service or tray/server process is active.
+$service = Get-Service -Name JellyfinServer -ErrorAction SilentlyContinue
+if (($service -and $service.Status -ne 'Stopped') -or
+    (Get-Process -Name jellyfin,Jellyfin.Windows.Tray -ErrorAction SilentlyContinue)) {
+    throw 'Stop the JellyfinServer service and Jellyfin server/tray processes before applying. No changes made.'
+}
+$current = [IO.File]::ReadAllBytes($ConfigPath)
+if ([Convert]::ToBase64String($current) -cne [Convert]::ToBase64String($original)) {
+    throw 'Configuration changed since validation; rerun the script. No changes made.'
+}
+$backup = "$ConfigPath.bak-$([Guid]::NewGuid().ToString('N'))"
+$temp = "$ConfigPath.tmp-$([Guid]::NewGuid().ToString('N'))"
+try {
+    $xml.Save($temp)
+    [IO.File]::Replace($temp, $ConfigPath, $backup)
+} catch {
+    throw 'Could not save the configuration. Check file permissions and available space.'
+} finally {
+    if ([IO.File]::Exists($temp)) { [IO.File]::Delete($temp) }
+}
+Write-Host 'Saved configuration and backup. Start Jellyfin yourself, then run Refresh Guide in the dashboard.'
