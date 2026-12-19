@@ -1,0 +1,26 @@
+# Add this service to your existing docker compose file (under `services:`),
+# then run:  docker compose up -d hls-normaliser
+# Pick the `ports` line that matches where Jellyfin runs (see README.md, step 1).
+
+services:
+  hls-normaliser:
+    image: ghcr.io/nnufti/hls-normaliser:latest
+    container_name: hls-normaliser
+    environment:
+      - TZ=Australia/Sydney
+      # Your IPTV playlist. Change the city to match your current Jellyfin tuner URL.
+      - UPSTREAM_M3U=https://i.mjh.nz/au/Sydney/raw-tv.m3u8
+      # Orphan cleanup (recommended, see README): Jellyfin's address as seen from this container,
+      # and an API key from Jellyfin Dashboard -> API Keys, kept in your .env file.
+      #   Jellyfin on the same machine (not Docker): http://host.docker.internal:8096
+      #   Jellyfin in Docker on the same compose network: http://jellyfin:8096
+      - JELLYFIN_URL=http://host.docker.internal:8096
+      - JELLYFIN_API_KEY=${JELLYFIN_API_KEY}
+    volumes:
+      - ./hls-normaliser/data:/data
+    ports:
+      # Jellyfin installed directly on the same machine (not in Docker):
+      - 127.0.0.1:8555:8555
+      # Jellyfin in Docker on the same compose network: delete the line above;
+      # Jellyfin reaches the proxy as http://hls-normaliser:8555 with no port needed.
+    restart: unless-stopped

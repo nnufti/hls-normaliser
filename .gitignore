@@ -1,0 +1,5 @@
+# Runtime data and secrets never belong in the repo
+data/
+.env
+*.log
+__pycache__/
