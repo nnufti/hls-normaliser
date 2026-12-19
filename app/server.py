@@ -385,6 +385,8 @@ def variant_params(v):
 
 class Session:
     active = {}
+    OPEN_ATTEMPTS = 3
+    OPEN_BACKOFF = 0.5
 
     def __init__(self, app, ch, sink, mux=None):
         """sink: async callable(ts_bytes, duration_seconds) receiving one output segment.
@@ -412,9 +414,25 @@ class Session:
         self.sid = f"{ch.id}@{int(self.started)}"
         self.endlist = False
         self.error = None
+        self.next_seq = None
+        self.recent = deque(maxlen=HlsChannel.WINDOW)
+        self.initial_media = None
+        self.reset_candidate = None
 
     async def open(self):
-        final, text = await fetch_hls(self.http, self.ch.url, self.headers)
+        for attempt in range(self.OPEN_ATTEMPTS):
+            try:
+                final, text = await fetch_hls(self.http, self.ch.url, self.headers)
+                break
+            except (aiohttp.ClientResponseError, aiohttp.ClientConnectionError,
+                    aiohttp.ClientPayloadError, OSError, asyncio.TimeoutError) as e:
+                if (isinstance(e, aiohttp.ClientResponseError)
+                        and e.status not in (408, 429) and not 500 <= e.status < 600):
+                    raise
+                if attempt == self.OPEN_ATTEMPTS - 1:
+                    raise
+                log_failure(f"[{self.ch.id}] initial playlist (attempt {attempt + 1})", e)
+            await asyncio.sleep(self.OPEN_BACKOFF * (attempt + 1))
         if "#EXT-X-STREAM-INF" in text:
             master = parse_master(text, final)
             v = max(master.variants, key=lambda x: x.bandwidth)
@@ -423,6 +441,45 @@ class Session:
         else:
             self.media_url = final
             return text
+
+    async def read_media(self, text=None):
+        murl = self.media_url
+        if text is None:
+            murl, text = await fetch_hls(self.http, murl, self.headers)
+        return parse_media(text, murl)
+
+    async def recheck(self, previous):
+        candidate, previous.reset_candidate = previous.reset_candidate, None
+        media = await self.read_media(await self.open())
+        if media.endlist or not media.segments:
+            return False
+        self.next_seq = previous.next_seq
+        self.recent = previous.recent.copy()
+        self._resume(media)
+        last = media.segments[-1].seq
+        if self.next_seq is not None and last < self.next_seq:
+            # A single older playlist may be stale. Wait for the lower sequence to advance.
+            if not self.recent or last >= self.recent[0][1]:
+                return False
+            if candidate is None or last <= candidate:
+                previous.reset_candidate = last
+                return False
+            self.next_seq = None
+            self.recent.clear()
+        self.initial_media = media
+        return True
+
+    def _resume(self, media):
+        if self.next_seq is None or not media.segments or not self.recent:
+            return
+        last = media.segments[-1].seq
+        if last >= self.next_seq - 1:
+            return
+        # URLs can rotate or repeat. Only translate a reset when the overlap agrees.
+        offsets = {s.seq - seq for s in media.segments for url, seq in self.recent if s.url == url}
+        if len(offsets) == 1 and 0 not in offsets:
+            self.next_seq += offsets.pop()
+            self.recent.clear()
 
     async def get_bytes(self, url):
         for attempt in range(3):
@@ -536,51 +593,65 @@ class Session:
         Session.active[self.sid] = self
         log(f"[{self.ch.id}] stream start ({self.ch.name})")
         try:
-            initial = await self.open()
-            next_seq, force_disc, fails = None, False, 0
+            initial = await self.open() if self.initial_media is None else None
+            force_disc, fails = False, 0
+            was_live = False
+            end_pending = False
             missing_from = None
             behind_since = None
             while True:
                 try:
-                    if initial is not None:
-                        murl, text, initial = self.media_url, initial, None
+                    if self.initial_media is not None:
+                        m, self.initial_media = self.initial_media, None
                     else:
-                        murl, text = await fetch_hls(self.http, self.media_url, self.headers)
-                    m = parse_media(text, murl)  # a malformed playlist counts as a failed fetch
-                    self.endlist = m.endlist
-                    self.error = None
-                    fails = 0
+                        text, initial = initial, None
+                        m = await self.read_media(text)
                 except Exception as e:
+                    if end_pending:
+                        log_failure(f"[{self.ch.id}] ENDLIST confirmation (keeping final media)", e)
+                        return
                     fails += 1
                     self.error = upstream_error(f"media playlist (attempt {fails})", e)
                     if fails >= 3:
                         await asyncio.sleep(1)
                         initial = await self.open()
-                        next_seq, missing_from, force_disc, fails = None, None, True, 0
+                        self.next_seq, missing_from, force_disc, fails = None, None, True, 0
                     else:
                         await asyncio.sleep(1)
                     continue
+                if end_pending and not m.endlist:
+                    self._resume(m)
+                    self.pending_disc = True
+                end_pending = was_live and m.endlist
+                was_live = not m.endlist
+                self.endlist = m.endlist
+                self.error = None
+                fails = 0
+                delay = max(1.0, m.target / 2)
                 if not m.segments:
-                    if m.endlist:
+                    if m.endlist and not end_pending:
                         return
-                    await asyncio.sleep(1)
+                    await asyncio.sleep(delay if end_pending else 1)
                     continue
                 first, last = m.segments[0].seq, m.segments[-1].seq
                 live_edge = max(first, last - 2)
                 # ENDLIST may arrive one reload after a failed live segment. Retry only
                 # the missing tail, never a gap followed by already published media.
                 if m.endlist and missing_from is not None:
-                    next_seq = missing_from
-                if m.endlist and next_seq is not None and next_seq > last:
-                    return
-                if next_seq is None:
+                    self.next_seq = missing_from
+                if m.endlist and self.next_seq is not None and self.next_seq > last:
+                    if not end_pending:
+                        return
+                    await asyncio.sleep(delay)
+                    continue
+                if self.next_seq is None:
                     # Only the last window of a finite source can be served.
-                    next_seq = max(first, last - HlsChannel.WINDOW + 1) if m.endlist else live_edge
+                    self.next_seq = max(first, last - HlsChannel.WINDOW + 1) if m.endlist else live_edge
                     behind_since = None
-                elif next_seq < first:  # we fell behind the window: skip ahead
-                    log(f"[{self.ch.id}] fell behind, skipping {next_seq} -> {first}")
-                    next_seq, force_disc = first, True
-                elif next_seq > last + 1:
+                elif self.next_seq < first:  # we fell behind the window: skip ahead
+                    log(f"[{self.ch.id}] fell behind, skipping {self.next_seq} -> {first}")
+                    self.next_seq, force_disc = first, True
+                elif self.next_seq > last + 1:
                     # Upstream served a stale playlist (CDN lag) - never replay what was
                     # already sent; wait for it to catch up, and only treat it as a real
                     # sequence reset if it stays behind for a minute (rejoin at live edge).
@@ -588,15 +659,19 @@ class Session:
                     if time.time() - behind_since < 60:
                         await asyncio.sleep(1)
                         continue
-                    log(f"[{self.ch.id}] sequence reset {next_seq} -> {live_edge}")
-                    next_seq, force_disc = live_edge, True
+                    log(f"[{self.ch.id}] sequence reset {self.next_seq} -> {live_edge}")
+                    self.next_seq, force_disc = live_edge, True
                 behind_since = None
-                new = [s for s in m.segments if s.seq >= next_seq]
+                new = [s for s in m.segments if s.seq >= self.next_seq]
                 for s in new:
                     before = self.bytes
                     await self.emit(s, s.disc or force_disc)
                     if self.bytes != before:
                         missing_from = None
+                        self.recent.append((s.url, s.seq))
+                    elif end_pending:
+                        missing_from = s.seq
+                        break
                     elif m.endlist:
                         if self.error is None:
                             self.error = upstream_error(f"segment {s.seq}", ValueError("no playable media"))
@@ -604,10 +679,10 @@ class Session:
                     elif missing_from is None:
                         missing_from = s.seq
                     force_disc = False
-                    next_seq = s.seq + 1
-                if m.endlist:
+                    self.next_seq = s.seq + 1
+                if m.endlist and not end_pending:
                     return
-                await asyncio.sleep(max(1.0, m.target / 2))
+                await asyncio.sleep(delay)
         except asyncio.CancelledError:
             raise  # idle shutdown: must reach HlsChannel so it doesn't restart the session
         except Exception as e:
@@ -650,20 +725,23 @@ class HlsChannel:
     live = {}
     WINDOW = 10
     IDLE = 45
-    # Two 15s playlist reads, three 20s segment attempts, the 20s probe and backoff.
+    RECHECK = 10
     STARTUP = 120
 
     def __init__(self, app, ch):
+        self.app = app
         self.ch = ch
         self.segs = deque(maxlen=self.WINDOW)
         self.seq = 0
+        self.playlist_start_seq = 0
         self.target = 1
         self.last_access = time.time()
         self.ready = asyncio.Event()
         self.finished = False
+        self.recheck_at = 0
         self.waiters = 0
         self.session = None
-        self.task = asyncio.create_task(self._run(app))
+        self.task = asyncio.create_task(self._run())
         self.watch = asyncio.create_task(self._watch())
 
     @classmethod
@@ -681,25 +759,35 @@ class HlsChannel:
         if not self.session.endlist:
             self.ready.set()  # A source that started with ENDLIST publishes its window together.
 
-    async def _run(self, app):
+    async def _run(self):
         # Restart the upstream session if it ends while viewers remain, keeping segment
         # numbers and the output timeline continuous so Jellyfin's ffmpeg never notices.
-        mux = None
+        mux = self.session.mux if self.session else None
         try:
             while True:
-                session = Session(app, self.ch, self._add, mux)
+                session = Session(self.app, self.ch, self._add, mux)
+                if self.finished:
+                    try:
+                        if not await session.recheck(self.session):
+                            return
+                    except Exception as e:
+                        log_failure(f"[{self.ch.id}] final playlist recheck", e)
+                        return
+                    self.finished = False
+                    self.playlist_start_seq = self.seq
                 self.session = session
                 await session.run()
                 if session.endlist:
                     self.finished = session.error is None
                     break
-                if session.error is not None and not self.segs:
+                if session.error is not None and self.seq == self.playlist_start_seq:
                     break
                 if not self.waiters and time.time() - self.last_access > self.IDLE:
                     break  # nobody is watching: don't restart
                 mux = session.mux
                 await asyncio.sleep(2)
         finally:
+            self.recheck_at = time.monotonic() + self.RECHECK
             if not self.finished:
                 if HlsChannel.live.get(self.ch.id) is self:
                     del HlsChannel.live[self.ch.id]
@@ -718,15 +806,18 @@ class HlsChannel:
     async def playlist(self):
         self.waiters += 1
         try:
+            if self.finished and self.task.done() and time.monotonic() >= self.recheck_at:
+                self.ready.clear()
+                self.task = asyncio.create_task(self._run())
             await asyncio.wait_for(self.ready.wait(), self.STARTUP)
         except asyncio.TimeoutError:
-            if not self.segs:
+            if self.seq == self.playlist_start_seq:
                 raise self.startup_error() from None
             self.ready.set()  # A slow finite source can now be followed like a live stream.
         finally:
             self.waiters -= 1
             self.last_access = time.time()
-        segs = list(self.segs)
+        segs = [item for item in self.segs if item[0] >= self.playlist_start_seq]
         if self.task.done() and not self.finished:
             raise self.startup_error()
         cid = quote(self.ch.id, safe="")
