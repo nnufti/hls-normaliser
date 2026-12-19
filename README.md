@@ -85,6 +85,8 @@ Start it:
 docker compose up -d hls-normaliser
 ```
 
+Keep the proxy on a private network. It has no login, so don't expose its port to the internet.
+
 ### 2. Check it
 
 The first start takes a minute or two while it checks every channel. Then open
@@ -103,7 +105,8 @@ Dashboard → Live TV → edit your M3U tuner:
    channels in a way that Android TV players handle badly: constant buffering and jumping back
    and forth. With it off, Jellyfin repackages the stream with ffmpeg as normal. Several viewers
    on one channel still share one upstream stream inside the proxy.
-3. Save, then Dashboard → Scheduled Tasks → **Refresh Guide** → run it.
+3. Check **"Ignore DTS" is off**.
+4. Save, then Dashboard → Scheduled Tasks → **Refresh Guide** → run it.
 
 Leave the guide (XMLTV) settings alone. Channels keep their guide IDs, so the guide keeps working.
 
@@ -111,10 +114,25 @@ Leave the guide (XMLTV) settings alone. Channels keep their guide IDs, so the gu
 Jellyfin builds each channel's internal ID from the tuner URL, so changing the URL makes every
 channel "new". Note your favourite channels and any series recordings before switching.
 
-*Optional (Jellyfin installed on Windows):* `scripts/switch-tuner.ps1 -Url <proxy url>` does
-step 3 for you. It backs up `livetv.xml`, sets the URL, turns stream sharing off, restarts
-Jellyfin and makes Refresh Guide run on startup. It assumes the default install paths, so check
-the paths at the top of the script first.
+### Optional Windows tuner script
+
+Run this from the repo folder in PowerShell to preview the change. No files change by default.
+
+```powershell
+.\scripts\switch-tuner.ps1 -Url http://localhost:8555/playlist.m3u
+```
+
+If you have more than one M3U tuner, add `-CurrentUrl '<existing playlist URL>'` to select
+exactly one. Use `-ConfigPath '<path to livetv.xml>'` if Jellyfin uses a different config path.
+
+Stop the Jellyfin service and any Jellyfin server or tray processes yourself, then repeat the
+command with `-Apply`. The script refuses to save while Jellyfin is running. It backs up
+`livetv.xml` beside the original as `livetv.xml.bak-<unique id>`, changes the selected tuner's
+URL, and turns stream sharing off. Other tuners, "Ignore DTS", and scheduled tasks stay as they are.
+
+Start Jellyfin yourself, check "Ignore DTS" and "Allow stream sharing" are both off, then run
+**Refresh Guide** in the dashboard. For rollback, `-AllowStreamSharing` turns sharing back on
+if you had it on before.
 
 ## Getting updates
 
@@ -129,6 +147,7 @@ docker compose up -d hls-normaliser
 If you run Diun or Watchtower, they treat it like any other image, so you get a notification
 (or an automatic update) when a fix lands. Updating restarts the proxy, so anyone watching a
 live channel at that moment has to reopen it. Recordings in progress are interrupted too.
+Nested pass-through playlist links expire when the proxy restarts. Reopen the channel to load fresh links.
 
 To go back to an earlier build, every build is also tagged `sha-<commit>` (listed under
 Packages on the repo page). Put that tag in place of `latest`.
@@ -154,6 +173,24 @@ Clone the repo next to your compose file and swap the `image:` line for
 `http://localhost:8555/status` lists active streams and recent ad breaks, which helps match up
 anything odd you saw. The container log (`docker logs hls-normaliser`) shows each stream start
 and each ad break. Ad breaks are also logged to `data/adbreaks.jsonl`.
+
+### Offline tests
+
+From the repo folder, install the Python dependencies and run the unittest suite.
+
+```sh
+python -m pip install -r requirements.txt
+python -m unittest discover -s tests
+```
+
+On Windows, run the tuner script's fixture tests in PowerShell.
+
+```powershell
+powershell -NoProfile -File .\tests\test_switch_tuner.ps1
+```
+
+The fixture tests use temporary files and mock Jellyfin's service and process checks. They
+don't change your Jellyfin config or stop or start Jellyfin.
 
 ## Settings (environment variables)
 
