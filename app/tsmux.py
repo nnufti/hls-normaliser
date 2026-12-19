@@ -68,6 +68,18 @@ class Pes:
     def __init__(self, kind, data, pos):
         self.kind, self.data, self.pos = kind, data, pos
 
+    def has_header(self):
+        d = self.data
+        if len(d) < 6 or d[:3] != b"\x00\x00\x01":
+            return False
+        if d[3] in NO_OPT_HDR:
+            return True
+        if len(d) < 9 or len(d) < 9 + d[8]:
+            return False
+        # The advertised timestamps must fit before the elementary stream payload.
+        flags = d[7] >> 6
+        return flags == 0 or (flags == 2 and d[8] >= 5) or (flags == 3 and d[8] >= 10)
+
 
 class Demux:
     """Stateful demuxer; state (PMT/stream choice) survives between segments."""
@@ -78,8 +90,13 @@ class Demux:
         self.psi = {}
 
     def _section(self, pid, pkt_payload, pusi):
+        if not pkt_payload:
+            return None
         if pusi:
             ptr = pkt_payload[0]
+            if ptr + 1 >= len(pkt_payload):
+                self.psi.pop(pid, None)
+                return None
             self.psi[pid] = bytearray(pkt_payload[1 + ptr:])
         elif pid in self.psi:
             self.psi[pid] += pkt_payload
@@ -95,7 +112,7 @@ class Demux:
         return bytes(buf[:3 + ln])
 
     def _pat(self, sec):
-        if sec[0] != 0x00:
+        if len(sec) < 12 or sec[0] != 0x00:
             return
         end = len(sec) - 4
         i = 8
@@ -108,7 +125,7 @@ class Demux:
             i += 4
 
     def _pmt(self, sec):
-        if sec[0] != 0x02:
+        if len(sec) < 16 or sec[0] != 0x02:
             return
         end = len(sec) - 4
         pil = ((sec[10] & 0x0F) << 8) | sec[11]
@@ -142,12 +159,18 @@ class Demux:
             pid = ((h1 & 0x1F) << 8) | h2
             pusi = bool(h1 & 0x40)
             afc = (h3 >> 4) & 3
-            if (h3 & 0xC0) or not (afc & 1):  # scrambled or no payload
-                i += TS
-                continue
             p = i + 4
             if afc == 3:
                 p += 1 + data[i + 4]
+            if (h1 & 0x80) or (h3 & 0xC0) or afc == 0 or p >= i + TS:
+                # Never join payloads across a damaged or scrambled packet.
+                self.psi.pop(pid, None)
+                cur.pop(pid, None)
+                i += TS
+                continue
+            if afc == 2:  # adaptation only
+                i += TS
+                continue
             payload = data[p:i + TS]
             if pid == 0:
                 sec = self._section(pid, payload, pusi)
@@ -168,7 +191,7 @@ class Demux:
             i += TS
         out.extend(cur.values())
         out.sort(key=lambda x: x.pos)
-        return [p for p in out if p.data[:3] == b"\x00\x00\x01"]
+        return [p for p in out if p.has_header()]
 
     def types(self):
         return {k: (st, info) for (k, st, info) in self.streams.values()}
